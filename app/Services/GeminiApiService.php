@@ -3,8 +3,10 @@
 namespace App\Services;
 
 use Exception;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 class GeminiApiService
 {
@@ -16,21 +18,9 @@ class GeminiApiService
 
     private const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent';
 
-    private const GEMINI_MODELS = [
-        'gemini-pro-latest',
-        'gemini-3.1-pro',
-        'gemini-2.5-pro',
+    private const GEMINI_API_MODELS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models?key={api_key}';
 
-        'gemini-flash-latest',
-        'gemini-3.1-flash',
-        'gemini-2.5-flash',
-
-        'gemini-flash-lite-latest',
-        'gemini-3.1-flash-lite',
-        'gemini-2.5-flash-lite',
-    ];
-
-    private const MAX_RETRY_ATTEMPTS = 3;
+    private const MAX_RETRY_ATTEMPTS = 2;
 
     public function generateMCQ(
         string $topic,
@@ -115,10 +105,12 @@ class GeminiApiService
             - Do NOT include markdown code blocks, backticks, commentary, or text before/after the array.
             SYSTEM_INSTRUCTION;
 
-        $model = self::GEMINI_MODELS[$modelIndex];
+        $availableModels = $this->getAvailableModels();
+        $model = $availableModels[$modelIndex];
         $geminiApiUrl = str_replace('{model}', $model, self::GEMINI_API_URL);
         $requestTimeout = self::DEFAULT_REQUEST_TIMEOUT;
         $attempts = 0;
+        $response = null;
 
         while ($attempts < self::MAX_RETRY_ATTEMPTS) {
             try {
@@ -183,7 +175,7 @@ class GeminiApiService
 
         if ($response->failed()) {
             $nextModelIndex = $modelIndex + 1;
-            $validNextModel = isset(self::GEMINI_MODELS[$nextModelIndex]);
+            $validNextModel = isset($availableModels[$nextModelIndex]);
 
             if ($validNextModel) {
                 return $this->generateMCQ(
@@ -202,10 +194,69 @@ class GeminiApiService
             ];
         }
 
+        Log::info('Generation request completed successfully!', [
+            'model_used' => $model,
+            'available_models' => $availableModels,
+            'topic' => $topic,
+            'items_count' => $itemsCount,
+            'complexity_levels' => $complexityLevels,
+            'extra_instructions' => $extraInstructions,
+        ]);
+
         return [
             'success' => true,
             'data' => json_decode($response->json('candidates.0.content.parts.0.text'), true),
             'error' => null,
         ];
+    }
+
+    private function getAvailableModels(): array
+    {
+        return Cache::remember('gemini_mcq_models', now()->addMinutes(30), function () {
+            $apiKey = config('services.gemini.key', env('GEMINI_API_KEY'));
+            $endpoint = str_replace('{api_key}', $apiKey, self::GEMINI_API_MODELS_ENDPOINT);
+
+            $response = Http::withHeaders([
+                'x-goog-api-key' => $apiKey,
+                'Content-Type' => 'application/json',
+            ])->timeout(5)->get($endpoint);
+
+            if ($response->failed()) {
+                return ['gemini-pro-latest', 'gemini-flash-latest', 'gemini-flash-lite-latest'];
+            }
+
+            return collect($response->json('models', []))
+                ->filter(fn (array $m) => in_array('generateContent', $m['supportedGenerationMethods'] ?? [], true))
+                ->map(fn (array $m) => Str::after($m['name'], 'models/'))
+                ->filter(
+                    fn (string $id) => Str::startsWith($id, 'gemini-')
+                        && ! str_ends_with($id, '-latest')
+                        && ! preg_match('/(image|tts|live|audio|transcribe|nano-banana|robotics|computer-use|deep-research|embedding|aqa|customtools)/i', $id)
+                )
+                ->sortByDesc(function (string $id) {
+                    // 1. Capability Tier
+                    $tierScore = match (true) {
+                        str_contains($id, 'flash-lite') => 2000,
+                        str_contains($id, 'omni') => 2500,
+                        str_contains($id, 'argon') => 2800,
+                        (bool) preg_match('/(hydrogen|flash)/', $id) => 3000,
+                        str_contains($id, 'neon') => 4000,
+                        (bool) preg_match('/(carbon|pro)/', $id) => 5000,
+                        default => 1500,
+                    };
+
+                    // 2. Version Score (MUST use $m[1], not $m)
+                    $versionScore = preg_match('/gemini-(?:omni-)?(\d+(?:\.\d+)?)/', $id, $m)
+                        ? ((float) $m[1]) * 10
+                        : 0.0;
+
+                    // 3. Stability Tie-Breaker
+                    $stabilityScore = preg_match('/(preview|exp)/', $id) ? -0.5 : 0.0;
+
+                    return $tierScore + $versionScore + $stabilityScore;
+                })
+                ->values()
+                ->all();
+        });
     }
 }
