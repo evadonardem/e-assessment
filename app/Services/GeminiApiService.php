@@ -20,7 +20,7 @@ class GeminiApiService
 
     private const GEMINI_API_MODELS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models?key={api_key}';
 
-    private const MAX_RETRY_ATTEMPTS = 2;
+    private const MAX_RETRY_ATTEMPTS = 1;
 
     public function generateMCQ(
         string $topic,
@@ -118,6 +118,7 @@ class GeminiApiService
                     'x-goog-api-key' => env('GEMINI_API_KEY'),
                     'Content-Type' => 'application/json',
                 ])
+                    ->connectTimeout(10)
                     ->timeout($requestTimeout)
                     ->post($geminiApiUrl, [
                         'system_instruction' => [
